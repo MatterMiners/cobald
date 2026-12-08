@@ -6,7 +6,6 @@ from cobald.interfaces import Pool, PoolDecorator
 from cobald.daemon import service
 from typing import Any
 
-_DEFAULT_MAX_SHARE_DEVIATION = 0.05
 logger = logging.getLogger(__name__)
 
 
@@ -34,46 +33,29 @@ def _parameter_marker(backend: tuple[Any, ...]) -> str:
     raise NotImplementedError
 
 
-def _model_nominal(normalized_load: float) -> float:
-    """The default quadratic throttling curve for the normalized load."""
-    return 1.0 - normalized_load**2
-
-
-def _model_plus(normalized_load: float) -> float:
-    """The linear curve that throttles more strongly than the default."""
-    return 1.0 - normalized_load
-
-
-def _model_minus(normalized_load: float) -> float:
-    """The quartic curve that throttles more gently than the default."""
-    return 1.0 - normalized_load**4
-
-
 def _scale_factor(
-    normalized_load: float,
-    share_deviation: float,
-    max_share_deviation: float,
+    load: float,
+    threshold: float,
+    actual_share: float,
+    desired_share: float,
 ) -> float:
-    """Blend throttling curves according to deviation from 
-    the desired share and output scale factor for utilisation value.
+    """Return the fraction of the pool's utilisation to report.
 
-    share_deviation is mapped to a curve blend between -1 and 1. Zero uses
-    only the nominal curve. Positive values blend toward stronger throttling,
-    while negative values blend toward gentler throttling. Deviations at or
-    beyond ``max_share_deviation`` use the respective curve fully.
+    Above the threshold, pools using more than their desired share are
+    throttled more, and pools using less are throttled less. At the resource
+    limit, all pools report zero.
     """
-    assert 0 <= normalized_load <= 1
-    assert 0 < max_share_deviation <= 1
+    assert 0 <= threshold < 1
+    assert threshold <= load <= 1
 
-    # Convert the raw share difference to the [-1, 1] range used for blending.
-    # For example, with max_share_deviation=0.05, share_deviation=0.01 gives a
-    # curve_blend of 0.2: 80% nominal curve and 20% stronger curve.
-    curve_blend = min(1, max(-1, share_deviation / max_share_deviation))
+    if load == 1.0:
+        return 0.0
 
-    share_model = _model_plus if curve_blend > 0 else _model_minus
-    blend = abs(curve_blend)
+    normalized_load = (load - threshold) / (1.0 - threshold)
+    remaining = 1.0 - normalized_load
+    share_ratio = actual_share / desired_share
     
-    return (1.0 - blend) * _model_nominal(normalized_load) + blend * share_model(normalized_load)
+    return remaining / (remaining + normalized_load * share_ratio)
 
 
 @service(flavour=threading)
@@ -89,7 +71,6 @@ class SharedLimiter(PoolDecorator):
     :param default_limit: resource limit to store if ``resource_id`` is not yet present in the database
     :param threshold: relative total resource load at or below which no throttling is applied
     :param shares: relative number of shares assigned to this pool. Its desired fraction is this value divided by the shares of all pools using the resource
-    :param max_share_deviation: share difference at which the stronger or gentler throttling curve is applied fully
     :param interval: seconds between updates of the shared resource state
 
     The weighted ``supply`` determines how much of the shared resource this pool
@@ -175,27 +156,24 @@ class SharedLimiter(PoolDecorator):
         # Throttle utilisation if the shared resource exceeds its threshold.
         load = min(total_usage / limit, 1.0)
         desired_share = self.shares / total_shares
-        share_deviation = 0.0
+        actual_share = None
         if load <= threshold:
             # A total usage of zero produces zero load and returns here, which
-            # also prevents division by zero in the share calculation below.
+            # also prevents division by zero in the share calculation later.
             self._utilisation_scale = 1.0
         else:
-            normalized_load = (load - threshold) / (1 - threshold)
-            # Compare this pool's actual share of the total usage with its
-            # desired share and calculate the deviation.
-            share_deviation = my_usage / total_usage - desired_share
-
+            actual_share = my_usage / total_usage
             self._utilisation_scale = _scale_factor(
-                normalized_load,
-                share_deviation,
-                self.max_share_deviation,
+                load,
+                threshold,
+                actual_share,
+                desired_share
             )
 
         logger.debug(
             "updated shared limit: resource=%r pool=%r supply=%s "
             "weighted_total=%s limit=%s load=%s shares=%s total_shares=%s "
-            "desired_share=%s share_deviation=%s scale=%s utilisation=%s",
+            "desired_share=%s actual_share=%s scale=%s utilisation=%s",
             self.resource_id,
             self.pool_id,
             supply,
@@ -205,7 +183,7 @@ class SharedLimiter(PoolDecorator):
             self.shares,
             total_shares,
             desired_share,
-            share_deviation,
+            actual_share,
             self._utilisation_scale,
             self.utilisation,
         )
@@ -220,7 +198,6 @@ class SharedLimiter(PoolDecorator):
         default_limit: float,
         threshold: float = 0.9,
         shares: float = 1.0,
-        max_share_deviation: float = _DEFAULT_MAX_SHARE_DEVIATION,
         interval: float = 1.0,
     ):
         super().__init__(target)
@@ -228,7 +205,6 @@ class SharedLimiter(PoolDecorator):
         assert 0 <= threshold < 1
         assert usage_weight > 0
         assert shares > 0
-        assert 0 < max_share_deviation <= 1
         assert default_limit > 0
         assert interval > 0
 
@@ -239,7 +215,6 @@ class SharedLimiter(PoolDecorator):
         self.default_limit = default_limit
         self.threshold = threshold
         self.shares = shares
-        self.max_share_deviation = max_share_deviation
         self.interval = interval
         self._utilisation_scale = 1.0
 

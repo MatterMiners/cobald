@@ -5,7 +5,7 @@ import pytest
 
 from ..mock.pool import FullMockPool
 
-from cobald.decorator.sharedlimiter import SharedLimiter
+from cobald.decorator.sharedlimiter import SharedLimiter, _scale_factor
 
 import sqlite3
 
@@ -84,6 +84,24 @@ def clean_sqlite_test_db():
     except FileNotFoundError:
         pass
 
+@pytest.mark.parametrize(
+    "load, actual_share, expected_scale",
+    [
+        (0.9, 0.6, 1.0),
+        (0.9001, 0.6, 0.999 / 1.0005),
+        (0.95, 0.2, 2 / 3),
+        (0.95, 0.4, 0.5),
+        (0.95, 0.6, 0.4),
+        (0.999, 0.0, 1.0),
+        (1.0, 0.0, 0.0),
+        (1.0, 0.6, 0.0),
+    ],
+)
+def test_scale_factor_share_correction(load, actual_share, expected_scale):
+    scale = _scale_factor(load, threshold=0.9, actual_share=actual_share, desired_share=0.4)
+    assert scale == pytest.approx(expected_scale)
+
+
 class TestSharedLimiter(object):
     def test_init_enforcement(self):
         pool = FullMockPool()
@@ -100,10 +118,6 @@ class TestSharedLimiter(object):
                     **db_ipnut,
                     **{**default_inputs, "usage_weight": 0},
                 )
-            with pytest.raises(AssertionError):
-                SharedLimiter(pool, **db_ipnut, **default_inputs, max_share_deviation=0)
-            with pytest.raises(AssertionError):
-                SharedLimiter(pool, **db_ipnut, **default_inputs, max_share_deviation=2)
             with pytest.raises(AssertionError):
                 SharedLimiter(
                     pool,
@@ -273,11 +287,11 @@ class TestSharedLimiter(object):
             got = limiter.utilisation
             assert got == pytest.approx(pool.utilisation)
 
-    def test_utilisation_models_curve_blend_and_sf_ordering(self):
+    def test_utilisation_share_correction_ordering(self):
         """
-        Combine nominal/plus/minus checks:
+        Compare pools above, at, and below their desired shares.
 
-        Expect: util_plus < util_nom < util_minus (for the same normalized load)
+        Expect: util_above < util_at < util_below for the same normalized load.
         """
         pool = FullMockPool()
         pool.utilisation = 1.0
@@ -287,14 +301,8 @@ class TestSharedLimiter(object):
             threshold = 0.9
             other_usage = 70.0  # ensures load < 1.0
 
-            expected_params = {
-                "my_usage": 25.0,
-                "total_usage": 95.0,
-                "load": 0.95
-            }
-
-            # --- Nominal (curve_blend == 0) ---
-            nominal = SharedLimiter(
+            # --- At the desired share ---
+            at_share = SharedLimiter(
                 pool, **db_input, **default_inputs,
                 threshold=threshold, shares=25.0
             )
@@ -305,24 +313,23 @@ class TestSharedLimiter(object):
                 shares=70.0,
             )
 
-            nominal._update()
-            util_nom = nominal.utilisation
+            at_share._update()
+            util_at = at_share.utilisation
 
-            # --- Plus (curve_blend > 0) ---
-            plus = SharedLimiter(
+            # --- Above the desired share ---
+            above_share = SharedLimiter(
                 pool, **db_input, **default_inputs,
                 threshold=threshold, shares=5.0
             )
-            plus._update()
-            util_plus = plus.utilisation
+            above_share._update()
+            util_above = above_share.utilisation
 
-            # --- Minus (curve_blend < 0) ---
-            minus = SharedLimiter(
+            # --- Below the desired share ---
+            below_share = SharedLimiter(
                 pool, **db_input, **default_inputs,
                 threshold=threshold, shares=60.0
             )
-            minus._update()
-            util_minus = minus.utilisation
+            below_share._update()
+            util_below = below_share.utilisation
 
-            # Ordering
-            assert util_plus < util_nom < util_minus
+            assert util_above < util_at < util_below
