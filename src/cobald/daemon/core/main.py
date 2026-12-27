@@ -8,6 +8,8 @@ import logging
 import pathlib
 import platform
 
+from yaml.error import MarkedYAMLError
+
 import cobald.__about__
 
 from .logger import initialise_logging
@@ -55,10 +57,24 @@ async def configured_services(path: pathlib.Path, timeout: float | None) -> None
 def cli_run():
     """Run the daemon from a command line interface"""
     options = CLI.parse_args()
-    run(
-        configuration=options.CONFIGURATION,
-        timeout=options.timeout,
-        level=options.log_level,
-        target=options.log_target,
-        short_format=options.log_journal,
-    )
+    try:
+        run(
+            configuration=options.CONFIGURATION,
+            timeout=options.timeout,
+            level=options.log_level,
+            target=options.log_target,
+            short_format=options.log_journal,
+        )
+    except MarkedYAMLError as error:
+        mark = error.problem_mark
+        # Services may parse other YAML documents while the daemon runs.
+        if mark is None or mark.name != str(options.CONFIGURATION):
+            raise
+        logging.getLogger(__package__).critical(
+            "Failed to load %s at line %d, column %d: %s",
+            mark.name,
+            mark.line + 1,
+            mark.column + 1,
+            error.problem,
+        )
+        raise SystemExit(1) from None
