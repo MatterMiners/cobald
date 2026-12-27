@@ -1,0 +1,10 @@
+category: fixed
+summary: "report the location of YAML configuration errors on the command line"
+description: |
+  When the YAML parser reports a problem in the daemon configuration file,
+  the command line logs the file name, line, column and reason before exiting
+  with a nonzero status. This also applies to unknown YAML tags.
+issues:
+- 54
+pull requests:
+- 191
